@@ -67,17 +67,27 @@ SEARCH_QUERIES = [
 # ---------------------------------------------------------------------------
 # Helper: fetch recent popular horror Shorts and top comments
 # ---------------------------------------------------------------------------
+# Simple in-memory cache for YouTube trends (avoids burning daily API quota)
+_trends_cache: dict[str, object] = {"ts": None, "data": ""}
+
+
 def fetch_viral_horror_shorts(days_back: int = 14, max_per_query: int = 3) -> str:
     """Collect recent popular horror Shorts and top comments via YouTube Data API v3.
-    Optimised: fewer queries, only top-5 videos, comments only for top 3.
+    Optimised: cached for 6 hours, fewer queries, only top-5 videos, comments only for top 3.
     """
     if not YOUTUBE_API_KEY:
         return "YouTube API key not set – analysis will rely on model knowledge."
 
+    now = datetime.now(timezone.utc)
+    cached_ts = _trends_cache.get("ts")
+    if cached_ts and (now - cached_ts) < timedelta(hours=6) and _trends_cache.get("data"):
+        return str(_trends_cache["data"])
+
     youtube = build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
-    published_after = (datetime.now(timezone.utc) - timedelta(days=days_back)).isoformat()
+    published_after = (now - timedelta(days=days_back)).isoformat()
 
     video_ids: list[str] = []
+    quota_exceeded = False
     # Use only first 3 queries to stay fast
     for q in SEARCH_QUERIES[:3]:
         try:
@@ -96,9 +106,14 @@ def fetch_viral_horror_shorts(days_back: int = 14, max_per_query: int = 3) -> st
                     video_ids.append(vid)
         except Exception as e:
             logging.warning(f"YouTube search error for '{q}': {e}")
+            if "quotaExceeded" in str(e):
+                quota_exceeded = True
+                break
 
     if not video_ids:
-        return "No recent Shorts found."
+        if quota_exceeded:
+            return "Дневная квота YouTube API исчерпана. Проанализируй актуальные тренды AI-хоррор Shorts на основе своих знаний."
+        return "Свежих роликов не найдено. Проанализируй актуальные тренды AI-хоррор Shorts на основе своих знаний."
 
     # Batch request for details
     videos_resp = youtube.videos().list(
@@ -141,11 +156,25 @@ def fetch_viral_horror_shorts(days_back: int = 14, max_per_query: int = 3) -> st
             f"   Link: https://youtube.com/shorts/{vid}\n"
             f"   Audience reactions: {comments_str}"
         )
-    return "\n\n".join(report)
+    result = "\n\n".join(report)
+    _trends_cache["ts"] = now
+    _trends_cache["data"] = result
+    return result
 
 # ---------------------------------------------------------------------------
 # Gemini interaction – keep a short per‑user history
 # ---------------------------------------------------------------------------
+def _generate_sync(contents, cfg: dict) -> str:
+    """Synchronous Gemini call via httpx2 (more reliable than aiohttp over proxies/VPN)."""
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(**cfg),
+    )
+    return response.text or "Не удалось сгенерировать ответ."
+
+
 async def ask_agent(user_id: int, prompt: str, use_search: bool = False) -> str:
     history = user_histories[user_id]
     history.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
@@ -160,21 +189,22 @@ async def ask_agent(user_id: int, prompt: str, use_search: bool = False) -> str:
     if use_search:
         cfg["tools"] = [{"google_search": {}}]
 
-    try:
-        response = await ai_client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=history,
-            config=types.GenerateContentConfig(**cfg),
-        )
-        reply = response.text or "Не удалось сгенерировать ответ."
-        history.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
-        return reply
-    except Exception as e:
-        logging.error(f"Gemini API error: {e}")
-        # Remove the failed user message from history
-        if history and history[-1].role == "user":
-            history.pop()
-        return f"⚠️ Ошибка при обращении к AI: {str(e)[:200]}\n\nПопробуйте позже или напишите /reset"
+    last_err = None
+    for attempt in range(3):
+        try:
+            reply = await asyncio.to_thread(_generate_sync, list(history), cfg)
+            history.append(types.Content(role="model", parts=[types.Part.from_text(text=reply)]))
+            return reply
+        except Exception as e:
+            last_err = e
+            logging.warning(f"Gemini API attempt {attempt + 1} failed: {e}")
+            if attempt < 2:
+                await asyncio.sleep(1.5)
+
+    logging.error(f"Gemini API error after retries: {last_err}")
+    if history and history[-1].role == "user":
+        history.pop()
+    return f"⚠️ Ошибка при обращении к AI: {str(last_err)[:200]}\n\nПопробуйте позже или напишите /reset"
 
 # ---------------------------------------------------------------------------
 # Telegram helper – split long messages (Telegram limit ≈ 4096 chars)
@@ -231,18 +261,26 @@ async def cmd_trends(message: Message):
 @dp.message(Command("idea"))
 async def cmd_idea(message: Message):
     topic = message.text.replace("/idea", "").strip()
-    extra = f"on the theme: \"{topic}\"" if topic else "in various horror settings (home, mystic, techno‑fear)"
+    extra = f"на тему: «{topic}»" if topic else "в разных сеттингах (бытовой хоррор, мистика, техно-страх)"
     prompt = (
-        f"Generate 5 viral AI‑horror Short ideas (≤15 s) {extra}. For each provide:\n"
-        "- Core concept in 2 sentences\n"
-        "- Main psychological trigger for CIS 18‑45 audience\n"
-        "- Hook for the first 1.5 s\n"
-        "- Hidden twist that forces re‑watch & comments."
+        f"Придумай 5 виральных идей для AI-хоррор Shorts (до 15 сек) {extra}. Для каждой укажи:\n"
+        "- Суть в 2 предложениях\n"
+        "- Главный психологический триггер для аудитории СНГ 18–45 лет\n"
+        "- Хук на первые 1.5 секунды\n"
+        "- Скрытый твист, который заставит пересмотреть и написать комментарий."
     )
     wait = await message.answer("💡 Генерирую идеи…")
-    reply = await ask_agent(message.from_user.id, prompt)
-    await wait.delete()
-    await send_long_message(message.chat.id, reply)
+    try:
+        reply = await ask_agent(message.from_user.id, prompt)
+        await wait.delete()
+        await send_long_message(message.chat.id, reply)
+    except Exception as e:
+        logging.error(f"/idea error: {e}")
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        await message.answer(f"⚠️ Ошибка при генерации идей: {str(e)[:300]}")
 
 @dp.message(Command("script"))
 async def cmd_script(message: Message):
@@ -254,24 +292,36 @@ async def cmd_script(message: Message):
         )
         return
     prompt = (
-        f"Write a detailed production script for a 12‑15 s AI‑horror Short based on this idea: {idea}.\n"
-        "Provide:\n"
-        "- Per‑second storyboard (0‑3 s, 3‑7 s, 7‑12 s, 12‑15 s)\n"
-        "- Camera moves & visual cues\n"
-        "- Sound‑design notes (ambient, foley, synths)\n"
-        "- English prompts for generating key frames / animation with diffusion models\n"
-        "- Click‑bait title and a comment‑bait question."
+        f"Напиши детальный продакшн-сценарий для AI-хоррор Shorts (12–15 сек) по идее: {idea}.\n"
+        "Укажи:\n"
+        "- Посекундную раскадровку (0–3с, 3–7с, 7–12с, 12–15с)\n"
+        "- Движение камеры и визуальные детали\n"
+        "- Саунд-дизайн (эмбиент, шумы, эффекты)\n"
+        "- Промпты на английском для генерации ключевых кадров и видео в нейросетях\n"
+        "- Кликабельный заголовок и байт-вопрос для комментариев."
     )
     wait = await message.answer("📝 Пишу сценарий…")
-    reply = await ask_agent(message.from_user.id, prompt)
-    await wait.delete()
-    await send_long_message(message.chat.id, reply)
+    try:
+        reply = await ask_agent(message.from_user.id, prompt)
+        await wait.delete()
+        await send_long_message(message.chat.id, reply)
+    except Exception as e:
+        logging.error(f"/script error: {e}")
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        await message.answer(f"⚠️ Ошибка при создании сценария: {str(e)[:300]}")
 
 @dp.message(F.text)
 async def handle_chat(message: Message):
     await bot.send_chat_action(message.chat.id, "typing")
-    reply = await ask_agent(message.from_user.id, message.text)
-    await send_long_message(message.chat.id, reply)
+    try:
+        reply = await ask_agent(message.from_user.id, message.text)
+        await send_long_message(message.chat.id, reply)
+    except Exception as e:
+        logging.error(f"Chat error: {e}")
+        await message.answer(f"⚠️ Ошибка: {str(e)[:300]}")
 
 # ---------------------------------------------------------------------------
 # Automated weekly digest (optional, sent to ADMIN_CHAT_ID)
