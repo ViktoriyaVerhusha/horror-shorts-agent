@@ -165,14 +165,17 @@ def fetch_viral_horror_shorts(days_back: int = 14, max_per_query: int = 3) -> st
 # Gemini interaction – keep a short per‑user history
 # ---------------------------------------------------------------------------
 def _generate_sync(contents, cfg: dict) -> str:
-    """Synchronous Gemini call via httpx2 (more reliable than aiohttp over proxies/VPN)."""
+    """Synchronous streaming Gemini call via httpx2 (prevents idle proxy disconnects)."""
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = client.models.generate_content(
+    chunks = []
+    for chunk in client.models.generate_content_stream(
         model=GEMINI_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(**cfg),
-    )
-    return response.text or "Не удалось сгенерировать ответ."
+    ):
+        if chunk.text:
+            chunks.append(chunk.text)
+    return "".join(chunks) or "Не удалось сгенерировать ответ."
 
 
 async def ask_agent(user_id: int, prompt: str, use_search: bool = False) -> str:
