@@ -1,0 +1,19 @@
+# Secrets and environment
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Logs & temp
+*.log
+Plaintext1.txt
+requirements.txt.txt
